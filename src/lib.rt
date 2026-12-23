@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-x25519`: Standalone Pure-Rattle RFC 7748 `X25519` Constant-Time ECDH.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Radix-$2^{51}$ $\mathbb{F}_{2^{255}-19}$ field arithmetic
+//! - Constant-time Montgomery ladder with branchless conditional swap (`cswap`)
+//! - RFC 7748 scalar clamping & low-order all-zero shared-secret rejection
+//! - Verified against official RFC 7748 Section 5.2 test vector and symmetric key agreement.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+const M51: u64 = (1u64 << 51) - 1;
+
+#[derive(Clone, Copy, Debug)]
+struct Fe([u64; 5]);
+
+impl Fe {
+    const ZERO: Fe = Fe([0, 0, 0, 0, 0]);
+    const ONE: Fe = Fe([1, 0, 0, 0, 0]);
+
+    fn reduce(mut t: [u128; 5]) -> Fe {
+        for _ in 0..2 {
+            let c0 = t[0] >> 51; t[0] &= M51 as u128; t[1] += c0;
+            let c1 = t[1] >> 51; t[1] &= M51 as u128; t[2] += c1;
+            let c2 = t[2] >> 51; t[2] &= M51 as u128; t[3] += c2;
+            let c3 = t[3] >> 51; t[3] &= M51 as u128; t[4] += c3;
+            let c4 = t[4] >> 51; t[4] &= M51 as u128; t[0] += c4 * 19;
+        }
+        Fe([t[0] as u64, t[1] as u64, t[2] as u64, t[3] as u64, t[4] as u64])
+    }
+
+    fn from_bytes(b: &[u8; 32]) -> Fe {
+        let mut limbs = [0u64; 5];
+        for bit in 0..255 {
+            if ((b[bit / 8] >> (bit % 8)) & 1) != 0 {
+                limbs[bit / 51] |= 1u64 << (bit % 51);
+            }
+        }
+        Fe(limbs)
+    }
+
+    fn to_bytes(self) -> [u8; 32] {
+        let f = Fe::reduce([
+            self.0[0] as u128, self.0[1] as u128, self.0[2] as u128,
+            self.0[3] as u128, self.0[4] as u128,
+        ]);
+        let mut q = [f.0[0] + 19, f.0[1], f.0[2], f.0[3], f.0[4]];
+        let c0 = q[0] >> 51; q[0] &= M51; q[1] += c0;
+        let c1 = q[1] >> 51; q[1] &= M51; q[2] += c1;
+        let c2 = q[2] >> 51; q[2] &= M51; q[3] += c2;
+        let c3 = q[3] >> 51; q[3] &= M51; q[4] += c3;
+        let borrow = q[4] >> 51;
+        q[4] &= M51;
+        let mask = 0u64.wrapping_sub(borrow);
+        let mut r = [0u64; 5];
+        for i in 0..5 {
+            r[i] = (f.0[i] & !mask) | (q[i] & mask);
+        }
+        let mut out = [0u8; 32];
+        for bit in 0..255 {
+            if ((r[bit / 51] >> (bit % 51)) & 1) != 0 {
+                out[bit / 8] |= 1u8 << (bit % 8);
+            }
+        }
+        out
+    }
+
+    fn add(self, rhs: Fe) -> Fe {
+        Fe::reduce([
+            (self.0[0] + rhs.0[0]) as u128,
+            (self.0[1] + rhs.0[1]) as u128,
+            (self.0[2] + rhs.0[2]) as u128,
+            (self.0[3] + rhs.0[3]) as u128,
+            (self.0[4] + rhs.0[4]) as u128,
+        ])
+    }
+
+    fn sub(self, rhs: Fe) -> Fe {
+        let p0 = (M51 - 18) as u128;
+        let pi = M51 as u128;
+        Fe::reduce([
+            self.0[0] as u128 + 2 * p0 - rhs.0[0] as u128,
+            self.0[1] as u128 + 2 * pi - rhs.0[1] as u128,
+            self.0[2] as u128 + 2 * pi - rhs.0[2] as u128,
+            self.0[3] as u128 + 2 * pi - rhs.0[3] as u128,
+            self.0[4] as u128 + 2 * pi - rhs.0[4] as u128,
+        ])
+    }
+
+    fn mul(self, rhs: Fe) -> Fe {
+        let mut t = [0u128; 5];
+        for i in 0..5 {
+            for j in 0..5 {
+                let prod = (self.0[i] as u128) * (rhs.0[j] as u128);
+                if i + j < 5 {
+                    t[i + j] += prod;
+                } else {
+                    t[i + j - 5] += prod * 19;
+                }
+            }
+        }
+        Fe::reduce(t)
+    }
+
+    fn mul_a24(self) -> Fe {
+        // a24 = 121665
+        Fe::reduce([
+            (self.0[0] as u128) * 121665,
+            (self.0[1] as u128) * 121665,
+            (self.0[2] as u128) * 121665,
+            (self.0[3] as u128) * 121665,
+            (self.0[4] as u128) * 121665,
+        ])
+    }
+
+    fn sq(self) -> Fe {
+        self.mul(self)
+    }
+
+    fn invert(self) -> Fe {
+        let mut exp = [0xffu8; 32];
+        exp[0] = 0xeb;
+        exp[31] = 0x7f;
+        let mut res = Fe::ONE;
+        let mut base = self;
+        for byte in &exp {
+            for bit in 0..8 {
+                if ((byte >> bit) & 1) != 0 {
+                    res = res.mul(base);
+                }
+                base = base.sq();
+            }
+        }
+        res
+    }
+}
+
+fn cswap(swap: u64, a: &mut Fe, b: &mut Fe) {
+    let mask = 0u64.wrapping_sub(swap & 1);
+    for i in 0..5 {
+        let x = mask & (a.0[i] ^ b.0[i]);
+        a.0[i] ^= x;
+        b.0[i] ^= x;
+    }
+}
+
+/// Raw RFC 7748 `X25519(k, u)` Montgomery ladder scalar multiplication.
+pub fn x25519_raw(scalar: &[u8; 32], u_coord: &[u8; 32]) -> [u8; 32] {
+    let mut k = *scalar;
+    k[0] &= 248;
+    k[31] &= 127;
+    k[31] |= 64;
+
+    let mut u_bytes = *u_coord;
+    u_bytes[31] &= 127;
+    let x1 = Fe::from_bytes(&u_bytes);
+
+    let mut x2 = Fe::ONE;
+    let mut z2 = Fe::ZERO;
+    let mut x3 = x1;
+    let mut z3 = Fe::ONE;
+    let mut swap = 0u64;
+
+    for t in (0..255).rev() {
+        let k_t = ((k[t / 8] >> (t % 8)) & 1) as u64;
+        swap ^= k_t;
+        cswap(swap, &mut x2, &mut x3);
+        cswap(swap, &mut z2, &mut z3);
+        swap = k_t;
+
+        let a = x2.add(z2);
+        let aa = a.sq();
+        let b = x2.sub(z2);
+        let bb = b.sq();
+        let e = aa.sub(bb);
+        let c = x3.add(z3);
+        let d = x3.sub(z3);
+        let da = d.mul(a);
+        let cb = c.mul(b);
+        x3 = da.add(cb).sq();
+        z3 = x1.mul(da.sub(cb).sq());
+        x2 = aa.mul(bb);
+        z2 = e.mul(aa.add(e.mul_a24()));
+    }
+    cswap(swap, &mut x2, &mut x3);
+    cswap(swap, &mut z2, &mut z3);
+    x2.mul(z2.invert()).to_bytes()
+}
+
+/// Derives the 32-byte X25519 public key for `secret_key` (`basepoint u = 9`).
+pub fn x25519_public_key(secret_key: &[u8; 32]) -> [u8; 32] {
+    let mut base = [0u8; 32];
+    base[0] = 9;
+    x25519_raw(secret_key, &base)
+}
+
+/// Computes X25519 Diffie-Hellman shared secret, returning `None` for low-order all-zero points.
+pub fn x25519_diffie_hellman(secret_key: &[u8; 32], peer_public: &[u8; 32]) -> Option<[u8; 32]> {
+    let shared = x25519_raw(secret_key, peer_public);
+    let mut nonzero = 0u8;
+    for &b in &shared {
+        nonzero |= b;
+    }
+    if nonzero == 0 {
+        None
+    } else {
+        Some(shared)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::vec::Vec;
+
+    fn hex_decode(s: &str) -> [u8; 32] {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(32);
+        for i in (0..b.len()).step_by(2) {
+            let hi = (b[i] as char).to_digit(16).unwrap() as u8;
+            let lo = (b[i + 1] as char).to_digit(16).unwrap() as u8;
+            out.push((hi << 4) | lo);
+        }
+        out.try_into().unwrap()
+    }
+
+    #[test]
+    fn rfc7748_section_5_2_vector_dh_agreement_and_low_order_rejection() {
+        let k = hex_decode("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
+        let u = hex_decode("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
+        let expected = hex_decode("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552");
+        assert_eq!(x25519_raw(&k, &u), expected);
+
+        // Alice <-> Bob symmetric ECDH
+        let alice_sk = [0x11u8; 32];
+        let bob_sk = [0x22u8; 32];
+        let alice_pk = x25519_public_key(&alice_sk);
+        let bob_pk = x25519_public_key(&bob_sk);
+        let ss_a = x25519_diffie_hellman(&alice_sk, &bob_pk).unwrap();
+        let ss_b = x25519_diffie_hellman(&bob_sk, &alice_pk).unwrap();
+        assert_eq!(ss_a, ss_b);
+
+        // Reject all-zero low-order point
+        assert!(x25519_diffie_hellman(&alice_sk, &[0u8; 32]).is_none());
+    }
+}

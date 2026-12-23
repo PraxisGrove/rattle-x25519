@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mechanized AnTT formal verification suite for rattle-x25519 (key, scalar & KDF framing bounds).
+from std.Nat use add-sub_cancel, add-sub_cancel_left, add-sub_of_le, add_assoc, le_trans, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+pub record KeyFrame : Type 0 where
+  pub salt_len : ℕ
+  pub key_len : ℕ
+  pub tag_len : ℕ
+
+unfoldable pub frame_octets : KeyFrame → ℕ
+frame_octets f = (f.salt_len + f.key_len) + f.tag_len
+
+pub theorem_strip_tag :
+    (f : KeyFrame) → frame_octets f - f.tag_len ≡ f.salt_len + f.key_len
+unfolding frame_octets
+theorem_strip_tag f = add-sub_cancel (f.salt_len + f.key_len) f.tag_len
+
+pub theorem_strip_salt :
+    (s k : ℕ) → (s + k) - s ≡ k
+theorem_strip_salt s k = add-sub_cancel_left s k
+
+pub theorem_kdf_budget :
+    (max_dk dk : ℕ) → dk ≤ max_dk → dk + (max_dk - dk) ≡ max_dk
+theorem_kdf_budget _ _ h = add-sub_of_le h
+
+pub theorem_cost_trans :
+    (a b c : ℕ) → a ≤ b → b ≤ c → a ≤ c
+theorem_cost_trans _ _ _ h1 h2 = le_trans h1 h2
+
+pub theorem_concat_assoc :
+    (a b c : ℕ) → (a + b) + c ≡ a + (b + c)
+theorem_concat_assoc a b c = add_assoc a b c

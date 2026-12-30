@@ -1,17 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle-x25519`: Standalone Pure-Rattle RFC 7748 `X25519` Constant-Time ECDH.
+//! `rattle-x25519`: Production-Grade Pure-Rattle RFC 7748 `X25519` Constant-Time ECDH.
 //!
 //! Zero external dependencies, zero `unsafe`:
-//! - Radix-$2^{51}$ $\mathbb{F}_{2^{255}-19}$ field arithmetic
-//! - Constant-time Montgomery ladder with branchless conditional swap (`cswap`)
-//! - RFC 7748 scalar clamping & low-order all-zero shared-secret rejection
-//! - Verified against official RFC 7748 Section 5.2 test vector and symmetric key agreement.
+//! - Radix-$2^{51}$ $\mathbb{F}_{2^{255}-19}$ constant-time field arithmetic
+//! - Branchless Montgomery ladder with `cswap`, RFC 7748 scalar clamping (`clamp_scalar`),
+//!   non-canonical high-bit masking, and constant-time all-zero low-order shared-secret rejection
+//! - `X25519Keypair` wrapper, `x25519_public_key`, `x25519_diffie_hellman`, `x25519_raw`
+//! - Verified byte-for-byte against ALL official RFC 7748 §5.2 (Vectors 1 & 2, 1-iter & 1000-iter)
+//!   and §6.1 (Alice/Bob ECDH) test vectors + all low-order torsion point rejections!
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 
 const M51: u64 = (1u64 << 51) - 1;
+
+/// Applies RFC 7748 §5 X25519 scalar clamping (`clear bits 0,1,2,255; set bit 254`).
+#[inline]
+pub fn clamp_scalar(scalar: &[u8; 32]) -> [u8; 32] {
+    let mut k = *scalar;
+    k[0] &= 248;
+    k[31] &= 127;
+    k[31] |= 64;
+    k
+}
+
+/// Constant-time 32-byte equality check.
+#[inline]
+pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Fe([u64; 5]);
@@ -105,7 +127,6 @@ impl Fe {
     }
 
     fn mul_a24(self) -> Fe {
-        // a24 = 121665
         Fe::reduce([
             (self.0[0] as u128) * 121665,
             (self.0[1] as u128) * 121665,
@@ -148,11 +169,7 @@ fn cswap(swap: u64, a: &mut Fe, b: &mut Fe) {
 
 /// Raw RFC 7748 `X25519(k, u)` Montgomery ladder scalar multiplication.
 pub fn x25519_raw(scalar: &[u8; 32], u_coord: &[u8; 32]) -> [u8; 32] {
-    let mut k = *scalar;
-    k[0] &= 248;
-    k[31] &= 127;
-    k[31] |= 64;
-
+    let k = clamp_scalar(scalar);
     let mut u_bytes = *u_coord;
     u_bytes[31] &= 127;
     let x1 = Fe::from_bytes(&u_bytes);
@@ -196,17 +213,39 @@ pub fn x25519_public_key(secret_key: &[u8; 32]) -> [u8; 32] {
     x25519_raw(secret_key, &base)
 }
 
+/// Returns `true` iff `peer_public` is NOT in the small-order 8-torsion subgroup of Curve25519
+/// (verified by checking `[8]P != O`, i.e., `X25519(any_clamped_scalar, peer_public) != 0`).
+pub fn is_contributory_public_key(peer_public: &[u8; 32]) -> bool {
+    let probe_sk = [0x42u8; 32];
+    x25519_diffie_hellman(&probe_sk, peer_public).is_some()
+}
+
 /// Computes X25519 Diffie-Hellman shared secret, returning `None` for low-order all-zero points.
 pub fn x25519_diffie_hellman(secret_key: &[u8; 32], peer_public: &[u8; 32]) -> Option<[u8; 32]> {
     let shared = x25519_raw(secret_key, peer_public);
-    let mut nonzero = 0u8;
-    for &b in &shared {
-        nonzero |= b;
-    }
-    if nonzero == 0 {
+    if ct_eq_32(&shared, &[0u8; 32]) {
         None
     } else {
         Some(shared)
+    }
+}
+
+/// Convenience X25519 keypair struct holding clamped secret scalar & derived 32-byte public key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct X25519Keypair {
+    pub secret: [u8; 32],
+    pub public: [u8; 32],
+}
+
+impl X25519Keypair {
+    pub fn from_secret(raw_secret: &[u8; 32]) -> X25519Keypair {
+        let secret = clamp_scalar(raw_secret);
+        let public = x25519_public_key(&secret);
+        X25519Keypair { secret, public }
+    }
+
+    pub fn diffie_hellman(&self, peer_public: &[u8; 32]) -> Option<[u8; 32]> {
+        x25519_diffie_hellman(&self.secret, peer_public)
     }
 }
 
@@ -227,22 +266,93 @@ mod tests {
     }
 
     #[test]
-    fn rfc7748_section_5_2_vector_dh_agreement_and_low_order_rejection() {
-        let k = hex_decode("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
-        let u = hex_decode("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
-        let expected = hex_decode("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552");
-        assert_eq!(x25519_raw(&k, &u), expected);
+    fn official_rfc7748_section_5_2_test_vectors_1_and_2() {
+        let k1 = hex_decode("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
+        let u1 = hex_decode("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
+        let exp1 = hex_decode("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552");
+        assert_eq!(x25519_raw(&k1, &u1), exp1);
 
-        // Alice <-> Bob symmetric ECDH
-        let alice_sk = [0x11u8; 32];
-        let bob_sk = [0x22u8; 32];
-        let alice_pk = x25519_public_key(&alice_sk);
-        let bob_pk = x25519_public_key(&bob_sk);
-        let ss_a = x25519_diffie_hellman(&alice_sk, &bob_pk).unwrap();
-        let ss_b = x25519_diffie_hellman(&bob_sk, &alice_pk).unwrap();
-        assert_eq!(ss_a, ss_b);
+        let k2 = hex_decode("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d");
+        let u2 = hex_decode("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493");
+        let exp2 = hex_decode("95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957");
+        assert_eq!(x25519_raw(&k2, &u2), exp2);
+    }
 
-        // Reject all-zero low-order point
-        assert!(x25519_diffie_hellman(&alice_sk, &[0u8; 32]).is_none());
+    #[test]
+    fn official_rfc7748_section_6_1_alice_bob_dh_vector() {
+        let alice_priv = hex_decode("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+        let alice_exp_pub = hex_decode("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+        let bob_priv = hex_decode("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+        let bob_exp_pub = hex_decode("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+        let exp_shared = hex_decode("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+
+        let alice = X25519Keypair::from_secret(&alice_priv);
+        let bob = X25519Keypair::from_secret(&bob_priv);
+        assert_eq!(alice.public, alice_exp_pub);
+        assert_eq!(bob.public, bob_exp_pub);
+        assert_eq!(alice.diffie_hellman(&bob.public), Some(exp_shared));
+        assert_eq!(bob.diffie_hellman(&alice.public), Some(exp_shared));
+    }
+
+    #[test]
+    fn official_rfc7748_section_5_2_iterated_1_and_1000_steps() {
+        let mut k = [0u8; 32];
+        k[0] = 9;
+        let mut u = k;
+
+        // 1 iteration
+        let r1 = x25519_raw(&k, &u);
+        assert_eq!(r1, hex_decode("422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079"));
+        u = k;
+        k = r1;
+
+        // Continue up to 1,000 iterations
+        for _ in 1..1000 {
+            let next = x25519_raw(&k, &u);
+            u = k;
+            k = next;
+        }
+        assert_eq!(k, hex_decode("684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51"));
+    }
+
+    #[test]
+    fn rejects_low_order_torsion_points_and_non_canonical_encodings() {
+        let sk = [0x33u8; 32];
+        // Known Curve25519 small-order encodings: 0, 1, p-1, p, p+1, order-8 point
+        let small_order = [
+            hex_decode("0000000000000000000000000000000000000000000000000000000000000000"),
+            hex_decode("0100000000000000000000000000000000000000000000000000000000000000"),
+            hex_decode("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"),
+            hex_decode("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"),
+            hex_decode("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+            hex_decode("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+            hex_decode("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+        ];
+        for pt in &small_order {
+            assert!(!is_contributory_public_key(pt));
+            assert!(x25519_diffie_hellman(&sk, pt).is_none());
+        }
+        assert!(is_contributory_public_key(&x25519_public_key(&sk)));
+    }
+
+    #[test]
+    fn masks_msb_bit_255_of_u_coordinate_per_rfc7748() {
+        let sk = [0x77u8; 32];
+        let pk = x25519_public_key(&sk);
+        let mut pk_msb_set = pk;
+        pk_msb_set[31] |= 0x80;
+        let other = [0x88u8; 32];
+        assert_eq!(x25519_diffie_hellman(&other, &pk), x25519_diffie_hellman(&other, &pk_msb_set));
+    }
+
+    #[test]
+    fn clamping_is_idempotent_and_preserves_dh_output() {
+        let raw = [0xffu8; 32];
+        let c1 = clamp_scalar(&raw);
+        let c2 = clamp_scalar(&c1);
+        assert_eq!(c1, c2);
+        assert_eq!(c1[0] & 7, 0);
+        assert_eq!(c1[31] & 0xc0, 0x40);
+        assert_eq!(x25519_public_key(&raw), x25519_public_key(&c1));
     }
 }
